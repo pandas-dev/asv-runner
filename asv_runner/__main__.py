@@ -124,6 +124,12 @@ def _squash_store(args: argparse.Namespace) -> int:
     return hub.squash_cmd(args)
 
 
+def _remind_squash(args: argparse.Namespace) -> int:
+    from asv_runner import hub
+
+    return hub.remind_squash_cmd(args)
+
+
 def main() -> int | None:
     parser = argparse.ArgumentParser(description="CI orchestration for asv-runner")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -237,6 +243,16 @@ def main() -> int | None:
         help="Squash once the oldest commit is older than this.",
     )
     p.set_defaults(func=_squash_store)
+
+    p = sub.add_parser("remind-squash")
+    p.add_argument("--dataset", required=True, help=dataset_help)
+    p.add_argument(
+        "--max-history-gb",
+        type=float,
+        default=1.0,
+        help="Keep the squash issue open while history takes up more than this.",
+    )
+    p.set_defaults(func=_remind_squash)
 
     args = parser.parse_args()
     return args.func(args)

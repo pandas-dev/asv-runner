@@ -9,23 +9,31 @@ The store lives under ``data/`` in the dataset repo, so the dataset card
   recorded commit, so it fails if anything else pushed in the meantime.
 - ``squash-store`` squashes the repo's history to one commit once the oldest
   commit is old enough, and only if ``check-store`` passes between the oldest
-  commit and the store just pushed.
+  commit and the store just pushed. It is run by hand: Hugging Face does not
+  accept the workflow's Trusted Publisher token for squashing.
+- ``remind-squash`` keeps one GitHub issue open while the repo's history takes
+  up enough storage to be worth squashing.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import tempfile
 from pathlib import Path
 
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
+from huggingface_hub.hf_api import RepoFile
 
 from asv_runner import check_store
 from asv_runner.store import Store
+from asv_runner.util import gh, github_repo
 
 REPO_TYPE = "dataset"
 BRANCH = "main"
 PREFIX = "data"
+# The issue is found by this title, so changing it starts a new issue.
+SQUASH_ISSUE_TITLE = "Squash the Hugging Face dataset history"
 
 
 def head(api: HfApi, dataset: str) -> str:
@@ -128,8 +136,6 @@ def squash(
         problems = check_store.check(Store(old), Store(Path(store_root)))
     if problems:
         return [f"Checking against {oldest.commit_id}: {p}" for p in problems]
-    # Tells a bad token apart from super-squash refusing a good one.
-    api.auth_check(dataset, repo_type=REPO_TYPE, write=True)
     api.super_squash_history(
         dataset,
         branch=BRANCH,
@@ -141,6 +147,93 @@ def squash(
         "into one."
     )
     return []
+
+
+def storage(api: HfApi, dataset: str) -> tuple[int, int]:
+    """Bytes stored for the files on ``main``, and for history alone."""
+    used = api.dataset_info(dataset, expand=["usedStorage"]).used_storage
+    if used is None:
+        raise RuntimeError(f"Hugging Face did not report the storage {dataset} uses")
+    current = sum(
+        f.size
+        for f in api.list_repo_tree(
+            dataset, repo_type=REPO_TYPE, revision=BRANCH, recursive=True
+        )
+        if isinstance(f, RepoFile)
+    )
+    return current, used - current
+
+
+def squash_issue_body(dataset: str, current: int, history: int) -> str:
+    return f"""\
+Old versions of files in [`{dataset}`](https://huggingface.co/datasets/{dataset}) \
+take up {history / 1e9:.2f} GB, on top of {current / 1e9:.2f} GB for the current \
+files. Squashing the history to one commit frees that space. It cannot be undone.
+
+The nightly workflow cannot do this, because Hugging Face does not accept its \
+Trusted Publisher token for squashing. With `asv_runner` installed, and logged in \
+(`hf auth login`) to an account that can write to the dataset, run this in an empty \
+directory while the "Process ASV Results" workflow is not running:
+
+```
+python -m asv_runner pull-store --dataset {dataset} \\
+  --out store --revision-file hf-revision.txt
+python -m asv_runner squash-store --dataset {dataset} \\
+  --store store/data --revision-file hf-revision.txt --max-age-days 0
+```
+
+The nightly workflow closes this issue once the space is freed, and reopens it the \
+next time a squash is due. Unsubscribe from this issue to stop the reminders.
+"""
+
+
+def remind_squash(api: HfApi, dataset: str, max_history: int) -> str:
+    """Open or close the squash issue; return what was done.
+
+    The same issue is reopened every time, so that unsubscribing from it lasts.
+    """
+    current, history = storage(api, dataset)
+    due = history > max_history
+    repo = github_repo()
+    found = json.loads(
+        gh(
+            [
+                *("issue", "list", "--repo", repo, "--state", "all"),
+                *("--search", f'in:title "{SQUASH_ISSUE_TITLE}"'),
+                *("--json", "number,title,state"),
+            ]
+        )
+    )
+    # The search also matches longer titles. The oldest match is the one to reuse.
+    issue = min(
+        (i for i in found if i["title"] == SQUASH_ISSUE_TITLE),
+        key=lambda i: i["number"],
+        default=None,
+    )
+    is_open = issue is not None and issue["state"] == "OPEN"
+    summary = f"History takes up {history / 1e9:.2f} GB"
+    if due == is_open:
+        return f"{summary}; no change to the squash issue."
+    if issue is None:
+        body = squash_issue_body(dataset, current, history)
+        url = gh(
+            [
+                *("issue", "create", "--repo", repo),
+                *("--title", SQUASH_ISSUE_TITLE, "--body-file", "-"),
+            ],
+            input=body,
+        ).strip()
+        return f"{summary}; opened {url}."
+    number = str(issue["number"])
+    if not due:
+        gh(["issue", "close", number, "--repo", repo])
+        return f"{summary}; closed #{number}."
+    gh(
+        ["issue", "edit", number, "--repo", repo, "--body-file", "-"],
+        input=squash_issue_body(dataset, current, history),
+    )
+    gh(["issue", "reopen", number, "--repo", repo])
+    return f"{summary}; reopened #{number}."
 
 
 def pull_cmd(args) -> int:
@@ -172,3 +265,8 @@ def squash_cmd(args) -> int:
     for problem in problems:
         print(problem)
     return 1 if problems else 0
+
+
+def remind_squash_cmd(args) -> int:
+    print(remind_squash(HfApi(), args.dataset, int(args.max_history_gb * 1e9)))
+    return 0

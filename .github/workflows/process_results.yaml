@@ -131,14 +131,13 @@ jobs:
           git clone --quiet --depth 1 --branch "$CLAIMS_BRANCH" "$url" claims
           python -m asv_runner check-results --store store/data --claims claims/data/shas.txt
 
-      # Once the oldest dataset commit is over 30 days old, squash history to
-      # one commit, if check-store passes between that commit and this push.
-      - name: Squash store history
+      # Squashing the dataset's history has to be done by hand: Hugging Face does
+      # not accept the Trusted Publisher token for it. Opens an issue when the
+      # history is large enough, and closes it once squashed.
+      - name: Remind to squash store history
         env:
-          HF_OIDC_RESOURCE: datasets/${{ env.HF_DATASET }}
-        run: |
-          python -m asv_runner squash-store --dataset "$HF_DATASET" \
-            --store store/data --revision-file hf-revision.txt
+          GH_TOKEN: ${{ github.token }}
+        run: python -m asv_runner remind-squash --dataset "$HF_DATASET"
 
   deploy:
     name: Deploy Pages

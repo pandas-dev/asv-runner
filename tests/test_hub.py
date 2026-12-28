@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import fnmatch
 import hashlib
+import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import cast
 import polars as pl
 import pytest
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi
+from huggingface_hub.hf_api import RepoFile
 
 from asv_runner import hub
 from asv_runner.store import Store
@@ -40,6 +42,7 @@ class FakeHub:
 
     def __init__(self) -> None:
         self.clock = NOW - dt.timedelta(days=60)
+        self.used_storage: int | None = None
         self.commits: list[Commit] = []  # oldest first
         self._commit({".gitattributes": b"", "README.md": b"card"})
 
@@ -58,8 +61,18 @@ class FakeHub:
             return self.commits[-1]
         return next(c for c in self.commits if c.commit_id == revision)
 
-    def dataset_info(self, dataset: str, revision: str) -> SimpleNamespace:
-        return SimpleNamespace(sha=self._at(revision).commit_id)
+    def dataset_info(
+        self, dataset: str, revision: str = hub.BRANCH, expand=None
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            sha=self._at(revision).commit_id, used_storage=self.used_storage
+        )
+
+    def list_repo_tree(self, dataset, repo_type, revision, recursive) -> list[RepoFile]:
+        return [
+            RepoFile(path=path, size=len(data), oid="")
+            for path, data in self._at(revision).files.items()
+        ]
 
     def snapshot_download(
         self, dataset, repo_type, revision, local_dir, allow_patterns
@@ -88,9 +101,6 @@ class FakeHub:
 
     def list_repo_commits(self, dataset, repo_type, revision) -> list[Commit]:
         return self.commits[::-1]
-
-    def auth_check(self, dataset, repo_type, write) -> None:
-        pass
 
     def super_squash_history(self, dataset, branch, repo_type, commit_message) -> None:
         files = self.commits[-1].files
@@ -218,3 +228,60 @@ def test_no_squash_if_head_is_not_what_was_pushed(
     [problem] = hub.squash(repo.api, DATASET, store.root, rev, MONTH, now=NOW)
     assert problem.startswith(f"The head of {DATASET} is ")
     assert len(repo.commits) == 4
+
+
+class FakeIssues:
+    """Stands in for the ``gh`` CLI's issue commands."""
+
+    def __init__(self, *issues: dict) -> None:
+        self.issues = list(issues)
+        self.calls: list[str] = []
+
+    def gh(self, args: list[str], *, input: str | None = None) -> str:
+        command = args[1]
+        if command == "list":
+            return json.dumps(self.issues)
+        self.calls.append(command)
+        if command == "create":
+            title = args[args.index("--title") + 1]
+            self.issues.append(
+                {"number": 7, "title": title, "state": "OPEN", "body": input}
+            )
+            return "https://github.com/pandas-dev/asv-runner/issues/7\n"
+        issue = next(i for i in self.issues if i["number"] == int(args[2]))
+        if command == "edit":
+            issue["body"] = input
+        else:
+            issue["state"] = {"reopen": "OPEN", "close": "CLOSED"}[command]
+        return ""
+
+
+def test_remind_squash_reuses_one_issue(
+    repo: FakeHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Search matches longer titles too; this one must be left alone.
+    other = {"number": 3, "title": f"{hub.SQUASH_ISSUE_TITLE} faster", "state": "OPEN"}
+    fake = FakeIssues(other)
+    monkeypatch.setattr(hub, "gh", fake.gh)
+
+    def remind(history: int) -> list[str]:
+        fake.calls.clear()
+        repo.used_storage = len(b"card") + history
+        hub.remind_squash(repo.api, DATASET, max_history=1000)
+        return fake.calls
+
+    assert remind(1000) == []
+    assert remind(1001) == ["create"]
+    assert remind(1002) == []
+    assert remind(0) == ["close"]
+    assert remind(0) == []
+    assert remind(2_000_000_000) == ["edit", "reopen"]
+    assert remind(2_000_000_000) == []
+    [_, issue] = fake.issues
+    assert issue["state"] == "OPEN"
+    assert "take up 2.00 GB" in issue["body"]
+
+
+def test_remind_squash_fails_without_storage(repo: FakeHub) -> None:
+    with pytest.raises(RuntimeError, match="did not report the storage"):
+        hub.remind_squash(repo.api, DATASET, max_history=1000)

@@ -128,6 +128,8 @@ def squash(
         problems = check_store.check(Store(old), Store(Path(store_root)))
     if problems:
         return [f"Checking against {oldest.commit_id}: {p}" for p in problems]
+    # Tells a bad token apart from super-squash refusing a good one.
+    api.auth_check(dataset, repo_type=REPO_TYPE, write=True)
     api.super_squash_history(
         dataset,
         branch=BRANCH,

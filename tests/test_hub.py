@@ -89,6 +89,9 @@ class FakeHub:
     def list_repo_commits(self, dataset, repo_type, revision) -> list[Commit]:
         return self.commits[::-1]
 
+    def auth_check(self, dataset, repo_type, write) -> None:
+        pass
+
     def super_squash_history(self, dataset, branch, repo_type, commit_message) -> None:
         files = self.commits[-1].files
         self.commits = []
